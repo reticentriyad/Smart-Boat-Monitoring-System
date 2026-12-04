@@ -1,0 +1,72 @@
+#include <SPI.h>
+#include <LoRa.h>
+#include <TinyGPS++.h>
+#include <HardwareSerial.h>
+
+#define DEVICE_ID "JACKET_001"
+#define WATER_SENSOR_PIN 34
+#define LORA_SS 5
+#define LORA_RST 14
+#define LORA_DIO0 2
+
+const int waterThreshold = 2000;
+const unsigned long DANGER_INTERVAL = 30000UL;
+
+HardwareSerial GPSSerial(2);
+TinyGPSPlus gps;
+bool previousDanger = false;
+bool firstLoop = true;
+unsigned long lastDangerTx = 0;
+
+String latitude() { return gps.location.isValid() ? String(gps.location.lat(), 6) : "0"; }
+String longitude() { return gps.location.isValid() ? String(gps.location.lng(), 6) : "0"; }
+
+void sendPacket(const String &status) {
+  String packet = "JACKET|ID:" + String(DEVICE_ID) +
+                  "|STATUS:" + status + "|LAT:" + latitude() +
+                  "|LON:" + longitude();
+  LoRa.beginPacket();
+  LoRa.print(packet);
+  LoRa.endPacket();
+  Serial.println("TX: " + packet);
+  lastDangerTx = millis();
+}
+
+void setup() {
+  Serial.begin(115200);
+  randomSeed(esp_random());
+  pinMode(WATER_SENSOR_PIN, INPUT);
+  analogReadResolution(12);
+  GPSSerial.begin(9600, SERIAL_8N1, 16, 17);
+
+  LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
+  if (!LoRa.begin(433E6)) {
+    Serial.println("Life Jacket LoRa Failed!");
+    while (true) delay(1000);
+  }
+  delay(random(200, 1800));
+  Serial.println("Life Jacket Ready: " DEVICE_ID);
+}
+
+void loop() {
+  while (GPSSerial.available()) gps.encode(GPSSerial.read());
+
+  int waterLevel = analogRead(WATER_SENSOR_PIN);
+  bool danger = waterLevel > waterThreshold;
+
+  Serial.print("Water: "); Serial.print(waterLevel);
+  Serial.print(" | "); Serial.println(danger ? "DANGER" : "SAFE");
+
+  unsigned long now = millis();
+  if (danger && (firstLoop || !previousDanger)) {
+    sendPacket("DANGER");                // Immediate SOS
+  } else if (danger && now - lastDangerTx >= DANGER_INTERVAL) {
+    sendPacket("DANGER");                // Refresh GPS every 30 sec
+  } else if (!danger && previousDanger) {
+    sendPacket("SAFE");                  // One recovery packet
+  }
+  // No periodic SAFE packets by design.
+  previousDanger = danger;
+  firstLoop = false;
+  delay(100);
+}
