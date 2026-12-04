@@ -1,0 +1,353 @@
+#include <SPI.h>
+#include <LoRa.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <HardwareSerial.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SH1106G display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+#define LORA_SS 5
+#define LORA_RST 14
+#define LORA_DIO0 2
+#define BUZZER_PIN 25
+#define LED_PIN 26
+#define GSM_RX 16
+#define GSM_TX 17
+
+const char *AP_SSID = "SMART_BOAT_WIFI";
+const char *AP_PASSWORD = "BoatMonitor123"; // Change before deployment
+const String EMERGENCY_PHONE = "+8801615922753"; // Replace with your SMS recipient
+const unsigned long SMS_REPEAT_MS = 30000UL;
+const unsigned long BOAT_OFFLINE_MS = 300000UL;
+const int MAX_JACKETS = 10;
+
+HardwareSerial gsmSerial(2);
+WebServer server(80);
+
+struct Device {
+  String id, status, lat, lon, temp, envTemp, hum, leak;
+  bool danger, seen;
+  unsigned long lastSeen, lastSms;
+};
+
+Device boat = {"BOAT_001","UNKNOWN","0","0","0","0","0","0",false,false,0,0};
+Device jackets[MAX_JACKETS];
+int jacketCount = 0;
+
+// A FIFO keeps modem operations separate from LoRa packet reception.
+const int QUEUE_SIZE = 20;
+String smsQueue[QUEUE_SIZE];
+int qHead = 0, qTail = 0, qCount = 0;
+
+enum SmsPhase { SMS_IDLE, SMS_WAIT_PROMPT, SMS_WAIT_RESULT };
+SmsPhase smsPhase = SMS_IDLE;
+unsigned long smsPhaseAt = 0;
+String currentSms;
+bool gotPrompt = false;
+String modemReply = "";
+
+String getField(const String &packet, const String &key) {
+  String token = key + ":";
+  int p = packet.indexOf(token);
+  if (p < 0) return "";
+  p += token.length();
+  int e = packet.indexOf('|', p);
+  if (e < 0) e = packet.length();
+  return packet.substring(p, e);
+}
+
+String mapUrl(const String &lat, const String &lon) {
+  if (lat == "" || lon == "" || lat == "0" || lon == "0")
+    return "GPS unavailable";
+  return "https://maps.google.com/?q=" + lat + "," + lon;
+}
+
+bool addSms(const String &message) {
+  if (qCount >= QUEUE_SIZE) {
+    Serial.println("WARNING: SMS queue full; alert could not be queued.");
+    return false;
+  }
+  smsQueue[qTail] = message;
+  qTail = (qTail + 1) % QUEUE_SIZE;
+  qCount++;
+  return true;
+}
+
+void processSms() {
+  while (gsmSerial.available()) {
+    char c = (char)gsmSerial.read();
+    Serial.write(c);
+    modemReply += c;
+    if (modemReply.length() > 300) modemReply.remove(0, 150);
+    if (smsPhase == SMS_WAIT_PROMPT && c == '>') gotPrompt = true;
+  }
+
+  unsigned long now = millis();
+  if (smsPhase == SMS_IDLE) {
+    if (!qCount) return;
+    currentSms = smsQueue[qHead];
+    qHead = (qHead + 1) % QUEUE_SIZE;
+    qCount--;
+
+    gsmSerial.println("AT");
+    gsmSerial.println("AT+CMGF=1");
+    gsmSerial.print("AT+CMGS=\"");
+    gsmSerial.print(EMERGENCY_PHONE);
+    gsmSerial.println("\"");
+    gotPrompt = false;
+    modemReply = "";
+    smsPhase = SMS_WAIT_PROMPT;
+    smsPhaseAt = now;
+    return;
+  }
+
+  if (smsPhase == SMS_WAIT_PROMPT) {
+    if (gotPrompt) {
+      gsmSerial.print(currentSms);
+      gsmSerial.write(26); // Ctrl+Z
+      modemReply = "";
+      smsPhase = SMS_WAIT_RESULT;
+      smsPhaseAt = now;
+    } else if (now - smsPhaseAt > 10000UL) {
+      Serial.println("\nSIM800L prompt timeout. Check power, SIM and UART.");
+      smsPhase = SMS_IDLE;
+    }
+    return;
+  }
+
+  if (smsPhase == SMS_WAIT_RESULT) {
+    if (modemReply.indexOf("+CMGS:") >= 0 && modemReply.indexOf("OK") >= 0) {
+      Serial.println("\nSMS accepted by modem.");
+      smsPhase = SMS_IDLE;
+    } else if (modemReply.indexOf("ERROR") >= 0 || modemReply.indexOf("+CMS ERROR") >= 0) {
+      Serial.println("\nSIM800L reported SMS error.");
+      smsPhase = SMS_IDLE;
+    } else if (now - smsPhaseAt > 20000UL) {
+      Serial.println("\nSMS response timeout; modem/network may be unavailable.");
+      smsPhase = SMS_IDLE;
+    }
+  }
+}
+
+void sendDangerSms(Device &d, bool isBoat) {
+  String msg;
+  if (isBoat) {
+    msg = "ALERT: BOAT DANGER\nDevice: " + d.id +
+          "\nEngine: " + d.temp + "C\nEnv: " + d.envTemp +
+          "C\nHumidity: " + d.hum + "%\nLeak: " + d.leak +
+          "\nLocation: " + mapUrl(d.lat, d.lon);
+  } else {
+    msg = "SOS: LIFE JACKET DANGER\nDevice: " + d.id +
+          "\nWater detected.\nLocation: " + mapUrl(d.lat, d.lon);
+  }
+  addSms(msg);
+  d.lastSms = millis();
+}
+
+void handleBoat(const String &p) {
+  String id = getField(p, "ID");
+  if (id == "") id = "BOAT_001"; // Backward compatibility
+  if (id != "BOAT_001") return;
+
+  String s = getField(p, "STATUS");
+  if (s != "SAFE" && s != "DANGER") return;
+
+  bool wasDanger = boat.danger;
+  boat.id = id;
+  boat.status = s;
+  boat.temp = getField(p, "ENGTMP");
+  boat.envTemp = getField(p, "ENVTMP");
+  boat.hum = getField(p, "HUM");
+  boat.leak = getField(p, "LEAK");
+  boat.lat = getField(p, "LAT");
+  boat.lon = getField(p, "LON");
+  boat.seen = true;
+  boat.lastSeen = millis();
+  boat.danger = (s == "DANGER");
+
+  if (boat.danger && !wasDanger) {
+    boat.lastSms = 0;
+    sendDangerSms(boat, true);
+  } else if (!boat.danger && wasDanger) {
+    addSms("RECOVERY: BOAT SAFE\nDevice: " + boat.id +
+           "\nLocation: " + mapUrl(boat.lat, boat.lon));
+    boat.lastSms = millis();
+  }
+}
+
+Device *getJacket(const String &id) {
+  for (int i = 0; i < jacketCount; i++)
+    if (jackets[i].id == id) return &jackets[i];
+
+  if (jacketCount >= MAX_JACKETS) return nullptr;
+  Device &d = jackets[jacketCount++];
+  d.id = id; d.status = "UNKNOWN";
+  d.lat = "0"; d.lon = "0"; d.temp = "0"; d.envTemp = "0";
+  d.hum = "0"; d.leak = "0";
+  d.danger = false; d.seen = false; d.lastSeen = 0; d.lastSms = 0;
+  return &d;
+}
+
+void handleJacket(const String &p) {
+  String id = getField(p, "ID");
+  if (id == "") id = "JACKET_001"; // Backward compatibility
+  String s = getField(p, "STATUS");
+  if (s != "SAFE" && s != "DANGER") return;
+
+  Device *d = getJacket(id);
+  if (!d) {
+    Serial.println("Jacket capacity full; packet ignored: " + id);
+    return;
+  }
+
+  bool wasDanger = d->danger;
+  d->status = s;
+  d->lat = getField(p, "LAT");
+  d->lon = getField(p, "LON");
+  d->seen = true;
+  d->lastSeen = millis();
+  d->danger = (s == "DANGER");
+
+  if (d->danger && !wasDanger) {
+    d->lastSms = 0;
+    sendDangerSms(*d, false);
+  } else if (!d->danger && wasDanger) {
+    addSms("RECOVERY: LIFE JACKET SAFE\nDevice: " + d->id +
+           "\nLocation: " + mapUrl(d->lat, d->lon));
+    d->lastSms = millis();
+  }
+}
+
+void repeatDangerSms() {
+  unsigned long now = millis();
+  if (boat.danger && (boat.lastSms == 0 || now - boat.lastSms >= SMS_REPEAT_MS))
+    sendDangerSms(boat, true);
+
+  for (int i = 0; i < jacketCount; i++) {
+    Device &d = jackets[i];
+    if (d.danger && (d.lastSms == 0 || now - d.lastSms >= SMS_REPEAT_MS))
+      sendDangerSms(d, false);
+  }
+}
+
+String deviceJson(const Device &d, bool isBoat) {
+  String s = d.seen ? d.status : "UNKNOWN";
+  if (isBoat && d.seen && !d.danger && millis() - d.lastSeen > BOAT_OFFLINE_MS)
+    s = "OFFLINE";
+
+  String j = "{";
+  j += "\"id\":\"" + d.id + "\",";
+  j += "\"status\":\"" + s + "\",";
+  j += "\"danger\":" + String(d.danger ? "true" : "false") + ",";
+  j += "\"lat\":\"" + d.lat + "\",\"lon\":\"" + d.lon + "\",";
+  j += "\"temp\":\"" + d.temp + "\",\"envTemp\":\"" + d.envTemp + "\",";
+  j += "\"hum\":\"" + d.hum + "\",\"leak\":\"" + d.leak + "\",";
+  j += "\"lastSeenAgeSec\":" + String(d.seen ? (millis()-d.lastSeen)/1000UL : 0);
+  j += "}";
+  return j;
+}
+
+void apiStatus() {
+  String json = "{\"system\":\"SMART_BOAT\",";
+  json += "\"wifi\":{\"ssid\":\"" + String(AP_SSID) + "\",\"ip\":\"192.168.4.1\"},";
+  json += "\"boat\":" + deviceJson(boat, true) + ",\"jackets\":[";
+  for (int i = 0; i < jacketCount; i++) {
+    if (i) json += ",";
+    json += deviceJson(jackets[i], false);
+  }
+  json += "],\"smsQueue\":" + String(qCount) + "}";
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "application/json", json);
+}
+
+void updateOLED() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE);
+  display.setCursor(0, 0);
+  display.println("SMART BOAT BASE");
+  display.print("B:"); display.println(boat.status);
+  display.print("T:"); display.print(boat.temp);
+  display.print(" H:"); display.print(boat.hum);
+  display.print(" L:"); display.println(boat.leak);
+  display.print("B GPS:");
+  display.println(boat.seen ? boat.lat + "," + boat.lon : "Waiting");
+  if (jacketCount) {
+    display.print("J:"); display.print(jackets[0].id);
+    display.print(" "); display.println(jackets[0].status);
+    display.print("J GPS:");
+    display.println(jackets[0].lat + "," + jackets[0].lon);
+  } else display.println("Jacket: NO DATA");
+  display.print("SMS Queue:"); display.println(qCount);
+  display.display();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(LED_PIN, LOW);
+
+  Wire.begin();
+  if (!display.begin(0x3C, true)) Serial.println("SH1106 OLED failed");
+
+  gsmSerial.begin(9600, SERIAL_8N1, GSM_RX, GSM_TX);
+  delay(500);
+  gsmSerial.println("AT");
+  gsmSerial.println("AT+CMGF=1");
+
+  LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
+  if (!LoRa.begin(433E6)) {
+    Serial.println("LoRa Failed!");
+    while (true) delay(1000);
+  }
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  Serial.print("Base Station AP IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  server.on("/", HTTP_GET, []() {
+    server.send(200, "text/plain", "SMART BOAT BASE STATION. Use /api/status");
+  });
+  server.on("/api/status", HTTP_GET, apiStatus);
+  server.begin();
+
+  updateOLED();
+}
+
+void loop() {
+  server.handleClient();
+
+  int packetSize = LoRa.parsePacket();
+  if (packetSize) {
+    String packet;
+    while (LoRa.available()) packet += (char)LoRa.read();
+    Serial.println("LoRa RX: " + packet);
+
+    if (packet.startsWith("BOAT|")) handleBoat(packet);
+    else if (packet.startsWith("JACKET|")) handleJacket(packet);
+    updateOLED();
+  }
+
+  repeatDangerSms();
+  processSms();
+
+  bool alarm = boat.danger;
+  for (int i = 0; i < jacketCount; i++) alarm |= jackets[i].danger;
+  digitalWrite(LED_PIN, alarm ? HIGH : LOW);
+  digitalWrite(BUZZER_PIN, alarm ? HIGH : LOW);
+
+  static unsigned long lastScreen = 0;
+  if (millis() - lastScreen >= 1000UL) {
+    lastScreen = millis();
+    updateOLED();
+  }
+}
