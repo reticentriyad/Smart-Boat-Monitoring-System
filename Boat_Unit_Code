@@ -1,0 +1,140 @@
+#include <SPI.h>
+#include <LoRa.h>
+#include <TinyGPS++.h>
+#include <HardwareSerial.h>
+#include <DHT.h>
+#include <max6675.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#define DEVICE_ID "BOAT_001"
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+#define DHTPIN 4
+#define DHTTYPE DHT22
+#define WATER_LEAK_PIN 34
+#define LORA_SS 5
+#define LORA_RST 14
+#define LORA_DIO0 2
+
+const int thermoDO = 27, thermoCS = 26, thermoCLK = 25;
+const float ENGINE_TEMP_LIMIT = 70.0;
+const int LEAK_LIMIT = 3000;
+const unsigned long SAFE_INTERVAL = 120000UL;
+const unsigned long DANGER_INTERVAL = 30000UL;
+
+DHT dht(DHTPIN, DHTTYPE);
+HardwareSerial GPSSerial(2);
+TinyGPSPlus gps;
+MAX6675 thermocouple(thermoCLK, thermoCS, thermoDO);
+
+float envTemp = 0, envHum = 0, engineTemp = -1;
+int leakValue = 0;
+bool previousDanger = false;
+unsigned long lastTx = 0, lastRead = 0;
+
+String latitude() { return gps.location.isValid() ? String(gps.location.lat(), 6) : "0"; }
+String longitude() { return gps.location.isValid() ? String(gps.location.lng(), 6) : "0"; }
+
+void readSensors() {
+  envTemp = dht.readTemperature();
+  envHum = dht.readHumidity();
+  if (isnan(envTemp)) envTemp = 0;
+  if (isnan(envHum)) envHum = 0;
+  engineTemp = thermocouple.readCelsius();
+  if (isnan(engineTemp)) engineTemp = -1;
+  leakValue = analogRead(WATER_LEAK_PIN);
+}
+
+bool dangerNow() {
+  return engineTemp > ENGINE_TEMP_LIMIT || leakValue > LEAK_LIMIT;
+}
+
+void sendPacket(const String &status) {
+  String packet = "BOAT|ID:" + String(DEVICE_ID) +
+    "|STATUS:" + status + "|ENGTMP:" + String(engineTemp, 1) +
+    "|ENVTMP:" + String(envTemp, 1) + "|HUM:" + String(envHum, 1) +
+    "|LEAK:" + String(leakValue) + "|LAT:" + latitude() + "|LON:" + longitude();
+  LoRa.beginPacket();
+  LoRa.print(packet);
+  LoRa.endPacket();
+  Serial.println("TX: " + packet);
+  lastTx = millis();
+}
+
+void drawOLED(const String &status) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("SMART BOAT");
+  display.println(String("ID: ") + DEVICE_ID);
+  display.println("Status: " + status);
+  display.print("Engine: "); display.print(engineTemp, 1); display.println(" C");
+  display.print("Env: "); display.print(envTemp, 1);
+  display.print(" Hum: "); display.println(envHum, 0);
+  display.print("Leak: "); display.println(leakValue);
+  if (gps.location.isValid()) {
+    display.print("GPS:"); display.print(gps.location.lat(), 3);
+    display.print(","); display.println(gps.location.lng(), 3);
+  } else display.println("GPS: No Fix");
+  display.display();
+}
+
+void setup() {
+  Serial.begin(115200);
+  randomSeed(esp_random());
+  dht.begin();
+  pinMode(WATER_LEAK_PIN, INPUT);
+  analogReadResolution(12);
+  GPSSerial.begin(9600, SERIAL_8N1, 16, 17);
+  Wire.begin();
+
+  if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    display.clearDisplay(); display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE); display.setCursor(0, 10);
+    display.println("Boat Starting..."); display.display();
+  }
+
+  LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
+  if (!LoRa.begin(433E6)) {
+    Serial.println("LoRa init failed");
+    while (true) delay(1000);
+  }
+
+  delay(random(100, 1500));
+  readSensors();
+  previousDanger = dangerNow();
+  sendPacket(previousDanger ? "DANGER" : "SAFE"); // Initial status
+  drawOLED(previousDanger ? "DANGER" : "SAFE");
+}
+
+void loop() {
+  while (GPSSerial.available()) gps.encode(GPSSerial.read());
+
+  if (millis() - lastRead >= 1000UL) {
+    lastRead = millis();
+    readSensors();
+  }
+
+  bool danger = dangerNow();
+  unsigned long now = millis();
+
+  if (danger && !previousDanger) {
+    sendPacket("DANGER");                 // Immediate danger
+  } else if (!danger && previousDanger) {
+    sendPacket("SAFE");                   // One recovery packet
+  } else if (danger && now - lastTx >= DANGER_INTERVAL) {
+    sendPacket("DANGER");                 // Repeat every 30 sec
+  } else if (!danger && now - lastTx >= SAFE_INTERVAL) {
+    sendPacket("SAFE");                   // SAFE telemetry every 2 min
+  }
+
+  previousDanger = danger;
+  drawOLED(danger ? "DANGER" : "SAFE");
+  delay(10);
+}
